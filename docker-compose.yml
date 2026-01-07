@@ -1,0 +1,23 @@
+services:
+  web:
+    build: .
+    command: gunicorn --workers 3 --bind 0.0.0.0:8000 core.wsgi:application
+    volumes:
+      - .:/app
+      - static_volume:/app/static
+    expose:
+      - "8000"
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+    - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf
+    - static_volume:/app/static
+    depends_on:
+      - web
+
+
+volumes:
+  static_volume:
