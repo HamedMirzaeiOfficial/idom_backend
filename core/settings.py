@@ -172,7 +172,7 @@ REST_FRAMEWORK = {
 CORS_ALLOW_ALL_ORIGINS = True
 
 # N-Genius Payment Settings
-NGENIUS_API_KEY = os.environ.get('NGENIUS_API_KEY', '')
-NGENIUS_OUTLET_ID = os.environ.get('NGENIUS_OUTLET_ID', '')
+NGENIUS_API_KEY = os.environ.get('NGENIUS_API_KEY', 'ZjQ1ZTk3YTQtNDYxMi00YTE5LWFkMGQtNGI5NTJmZDBmNzAyOjU5YzMzNGZmLTFmMWQtNDdjZS05NTdkLTQxZmE4ZDYxMWRmZA==')
+NGENIUS_OUTLET_ID = os.environ.get('NGENIUS_OUTLET_ID', '0e47b9fc-f266-47ae-ae56-10395e72a680')
 NGENIUS_BASE_URL = os.environ.get('NGENIUS_BASE_URL', 'https://api-gateway.sandbox.ngenius-payments.com')
 NGENIUS_ENABLED = bool(NGENIUS_API_KEY and NGENIUS_OUTLET_ID)
