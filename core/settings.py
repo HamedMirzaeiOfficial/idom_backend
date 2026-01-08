@@ -15,6 +15,12 @@ from pathlib import Path
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Site URL for emails and notifications
+SITE_URL = os.environ.get('SITE_URL', 'http://127.0.0.1:8000')
+
+# Admin email for notifications
+ADMIN_EMAIL = os.environ.get('ADMIN_EMAIL', 'admin@idom.com')
+
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
@@ -33,7 +39,7 @@ ALLOWED_HOSTS = []
 LOCAL_APPS = [
     'account.apps.AccountConfig',
     'organization.apps.OrganizationConfig',
-    # 'home.apps.HomeConfig',
+    'home.apps.HomeConfig',
     # 'dashboard.apps.DashboardConfig',
     'payment.apps.PaymentConfig',
 ]
@@ -176,3 +182,6 @@ NGENIUS_API_KEY = os.environ.get('NGENIUS_API_KEY', 'ZjQ1ZTk3YTQtNDYxMi00YTE5LWF
 NGENIUS_OUTLET_ID = os.environ.get('NGENIUS_OUTLET_ID', '0e47b9fc-f266-47ae-ae56-10395e72a680')
 NGENIUS_BASE_URL = os.environ.get('NGENIUS_BASE_URL', 'https://api-gateway.sandbox.ngenius-payments.com')
 NGENIUS_ENABLED = bool(NGENIUS_API_KEY and NGENIUS_OUTLET_ID)
+# IMPORTANT: Sandbox doesn't support real MIT tokens - use Mock Mode for development
+NGENIUS_MOCK_MODE = os.environ.get('NGENIUS_MOCK_MODE', 'True').lower() == 'true'  # Set to True for Sandbox development
+

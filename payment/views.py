@@ -1,289 +1,228 @@
-from django.shortcuts import render, redirect, get_object_or_404
+"""
+Payment views with Hosted Payment Page (HPP) integration
+"""
+from django.shortcuts import render, redirect
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
-from django.http import JsonResponse, HttpResponse
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_http_methods
 from django.utils import timezone
 from django.conf import settings
-from django.db import models
+from django.views.decorators.csrf import csrf_exempt
+from django.http import JsonResponse
 from datetime import timedelta
-import json
-import requests
 from decimal import Decimal
 
-from .models import (
-    SubscriptionPlan, PaymentMethod, UserSubscription,
-    PaymentTransaction, PaymentWebhook
-)
-from .services import NGeniusPaymentService
+from .models import PaymentMethod, UserSubscription, PaymentTransaction, SubscriptionPlan
+from organization.models import Company, CompanyUser
+from .ngenius_service import NGeniusService
 
 
 @login_required
-def payment_page(request):
-    """صفحه پرداخت - انتخاب پلن و پرداخت"""
-    company = getattr(request.user, 'company', None)
+def setup_subscription(request):
+    """
+    Step 1: Create order and redirect to Hosted Payment Page
+    - Create pending subscription
+    - Create N-Genius order
+    - Redirect to HPP for card entry
+    """
+    # Get company
+    company = None
+    if hasattr(request.user, 'owned_company'):
+        company = request.user.owned_company.company
+    else:
+        company_user = CompanyUser.objects.filter(user=request.user, is_active=True).first()
+        if company_user:
+            company = company_user.company
+    
     if not company:
-        messages.error(request, 'شما باید عضو یک شرکت باشید.')
-        return redirect('home:index')
+        messages.error(request, 'You must be associated with a company.')
+        return redirect('/organization/dashboard/')
     
-    plans = SubscriptionPlan.objects.filter(
-        models.Q(company=company) | models.Q(company__isnull=True),
-        is_active=True
-    ).order_by('order', 'amount')
-    
-    current_subscription = UserSubscription.objects.filter(
+    # Check if already has subscription
+    existing = UserSubscription.objects.filter(
         company=company,
         user=request.user,
-        status__in=[UserSubscription.SubscriptionStatus.ACTIVE, UserSubscription.SubscriptionStatus.TRIAL]
+        status__in=['active', 'pending']
     ).first()
     
-    payment_methods = PaymentMethod.objects.filter(
-        user=request.user,
-        is_active=True
-    ).order_by('-is_default', '-created_at')
+    if existing:
+        messages.info(request, 'You already have a subscription.')
+        return redirect('/payment/subscription/')
     
-    context = {
-        'plans': plans,
-        'current_subscription': current_subscription,
-        'payment_methods': payment_methods,
-    }
-    
-    return render(request, 'payment/payment_page.html', context)
-
-
-@login_required
-@require_http_methods(["POST"])
-def create_subscription(request):
-    """ایجاد اشتراک جدید"""
-    company = getattr(request.user, 'company', None)
-    if not company:
-        return JsonResponse({'error': 'شما باید عضو یک شرکت باشید.'}, status=400)
-    
-    try:
-        data = json.loads(request.body)
-        plan_id = data.get('plan_id')
-        payment_method_id = data.get('payment_method_id')
-        
-        plan = get_object_or_404(SubscriptionPlan, id=plan_id, is_active=True)
-        payment_method = None
-        
-        if payment_method_id:
-            payment_method = get_object_or_404(
-                PaymentMethod,
-                id=payment_method_id,
+    if request.method == 'POST':
+        try:
+            # Get selected plan
+            plan_id = request.POST.get('plan_id')
+            if not plan_id:
+                messages.error(request, 'Please select a subscription plan.')
+                return redirect('/payment/setup-recurring/')
+            
+            try:
+                plan = SubscriptionPlan.objects.get(id=plan_id, is_active=True)
+            except SubscriptionPlan.DoesNotExist:
+                messages.error(request, 'Invalid subscription plan selected.')
+                return redirect('/payment/setup-recurring/')
+            
+            # Get card details from form (to store locally before sending to N-Genius)
+            card_number = request.POST.get('card_number', '').replace(' ', '')
+            expiry_month = request.POST.get('expiry_month', '')
+            expiry_year = request.POST.get('expiry_year', '')
+            cvv = request.POST.get('cvv', '')
+            cardholder_name = request.POST.get('cardholder_name', '')
+            
+            print(f"[SETUP] Card info received: {card_number[-4:] if len(card_number) >= 4 else 'N/A'}, "
+                  f"Expiry: {expiry_month}/{expiry_year}, Cardholder: {cardholder_name}")
+            
+            # Create/update payment method (to store card details)
+            payment_method, created = PaymentMethod.objects.get_or_create(
                 user=request.user,
-                is_active=True
-            )
-        
-        # محاسبه تاریخ‌ها
-        start_date = timezone.now()
-        if plan.trial_days > 0:
-            trial_end_date = start_date + timedelta(days=plan.trial_days)
-            end_date = trial_end_date + timedelta(days=30)  # بعد از دوره آزمایشی
-            status = UserSubscription.SubscriptionStatus.TRIAL
-        else:
-            trial_end_date = None
-            if plan.billing_cycle == 'monthly':
-                end_date = start_date + timedelta(days=30)
-            elif plan.billing_cycle == 'quarterly':
-                end_date = start_date + timedelta(days=90)
-            elif plan.billing_cycle == 'yearly':
-                end_date = start_date + timedelta(days=365)
-            else:
-                end_date = start_date + timedelta(days=30)
-            status = UserSubscription.SubscriptionStatus.PENDING
-        
-        next_billing_date = end_date
-        
-        # ایجاد اشتراک
-        subscription = UserSubscription.objects.create(
-            company=company,
-            user=request.user,
-            plan=plan,
-            payment_method=payment_method,
-            status=status,
-            amount=plan.amount,
-            currency=plan.currency,
-            billing_cycle=plan.billing_cycle,
-            start_date=start_date,
-            end_date=end_date,
-            next_billing_date=next_billing_date,
-            trial_end_date=trial_end_date,
-            auto_renew=True if payment_method else False
-        )
-        
-        # اگر payment method وجود دارد، پرداخت را انجام بده
-        if payment_method:
-            payment_service = NGeniusPaymentService()
-            result = payment_service.create_payment(
-                amount=plan.amount,
-                currency=plan.currency,
-                order_reference=f"SUB-{subscription.id}",
-                payment_token=payment_method.token,
-                customer_email=request.user.email,
-                customer_name=request.user.get_full_name() or request.user.username
+                company=company,
+                defaults={
+                    'method_type': 'card',
+                    'is_default': True,
+                    'is_active': True
+                }
             )
             
-            if result.get('success'):
-                transaction = PaymentTransaction.objects.create(
-                    company=company,
-                    user=request.user,
-                    subscription=subscription,
-                    payment_method=payment_method,
-                    transaction_type=PaymentTransaction.TransactionType.SUBSCRIPTION,
-                    status=PaymentTransaction.TransactionStatus.PROCESSING,
-                    amount=plan.amount,
-                    currency=plan.currency,
-                    description=f"Subscription payment for {plan.name}",
-                    ngenius_order_id=result.get('order_id'),
-                    ngenius_payment_id=result.get('payment_id'),
-                    ngenius_reference=result.get('reference'),
-                    metadata=result.get('metadata', {})
-                )
-                
-                subscription.ngenius_order_id = result.get('order_id')
-                subscription.ngenius_payment_id = result.get('payment_id')
-                subscription.save()
-                
-                return JsonResponse({
-                    'success': True,
-                    'subscription_id': subscription.id,
-                    'transaction_id': transaction.id,
-                    'message': 'اشتراک با موفقیت ایجاد شد و پرداخت در حال پردازش است.'
-                })
-            else:
-                subscription.status = UserSubscription.SubscriptionStatus.PENDING
-                subscription.save()
-                return JsonResponse({
-                    'success': False,
-                    'error': result.get('error', 'خطا در پردازش پرداخت')
-                }, status=400)
-        else:
-            return JsonResponse({
-                'success': True,
-                'subscription_id': subscription.id,
-                'message': 'اشتراک ایجاد شد. لطفا روش پرداخت را اضافه کنید.'
-            })
+            # Store card details BEFORE sending to N-Genius
+            payment_method.card_number = card_number
+            payment_method.card_last_four = card_number[-4:] if len(card_number) >= 4 else ''
+            payment_method.card_expiry_month = int(expiry_month) if expiry_month.isdigit() else 0
+            payment_method.card_expiry_year = int(expiry_year) if expiry_year.isdigit() else 0
+            payment_method.cvv = cvv
+            payment_method.cardholder_name = cardholder_name or request.user.get_full_name()
+            payment_method.card_type = 'VISA'  # Default, will be updated from N-Genius
+            payment_method.save()
             
-    except Exception as e:
-        return JsonResponse({'error': str(e)}, status=400)
+            print(f"[SETUP] Payment method created/updated: ID={payment_method.id}")
+            
+            # Create subscription (pending payment)
+            now = timezone.now()
+            subscription = UserSubscription.objects.create(
+                company=company,
+                user=request.user,
+                plan=plan,  # Selected plan
+                payment_method=payment_method,  # Link payment method
+                status='pending',
+                amount=plan.amount,  # Use plan amount
+                currency=plan.currency,  # Use plan currency
+                billing_cycle='monthly',
+                start_date=now,
+                end_date=now + timedelta(days=365),
+                next_billing_date=now + timedelta(days=30),
+                auto_renew=True
+            )
+            
+            # Create N-Genius order
+            ngenius = NGeniusService()
+            order_reference = f'CIT-{company.slug}-{subscription.id}-{int(timezone.now().timestamp())}'
+            
+            # Build callback URL (absolute URL required)
+            callback_url = request.build_absolute_uri(f'/payment/callback/?ref={order_reference}')
+            
+            order = ngenius.create_order(
+                amount=subscription.amount,
+                currency=subscription.currency,
+                action='PURCHASE',
+                reference=order_reference,
+                customer_email=company.email or request.user.email,
+                merchantAttributes={
+                    "redirectUrl": callback_url  # Auto-redirect after payment!
+                },
+                recurring={
+                    "type": "CIT",  # Customer Initiated Transaction
+                    "agreement": {"type": "UNSCHEDULED"}
+                }
+            )
+            
+            # Get payment URL
+            payment_url = order.get('_links', {}).get('payment', {}).get('href')
+            
+            if not payment_url:
+                raise Exception("No payment URL found in order response")
+            
+            # Save order details
+            subscription.ngenius_order_id = order.get('_id', '')
+            subscription.metadata = {
+                'order_reference': order_reference,
+                'order_response': order
+            }
+            subscription.save()
+            
+            # Create transaction record
+            PaymentTransaction.objects.create(
+                company=company,
+                user=request.user,
+                subscription=subscription,
+                transaction_type='initial_payment',
+                status='pending',
+                amount=subscription.amount,
+                currency=subscription.currency,
+                ngenius_order_id=order.get('_id', ''),
+                ngenius_reference=order_reference,
+                metadata={'order_response': order}
+            )
+            
+            print(f"[ORDER] Created for {company.name}: {order_reference}")
+            
+            # Redirect to Hosted Payment Page
+            return redirect(payment_url)
+            
+        except Exception as e:
+            print(f"[ERROR] Failed to create order: {e}")
+            import traceback
+            traceback.print_exc()
+            messages.error(request, f'Error: {str(e)}')
+    
+    # Get all active subscription plans
+    plans = SubscriptionPlan.objects.filter(is_active=True).order_by('display_order', 'amount')
+    
+    return render(request, 'payment/setup_recurring.html', {
+        'company': company,
+        'plans': plans,
+    })
 
 
 @login_required
-@require_http_methods(["POST"])
-def save_payment_method(request):
-    """ذخیره روش پرداخت (Card on File)"""
-    try:
-        data = json.loads(request.body)
-        token = data.get('token')
-        ngenius_payment_token_id = data.get('ngenius_payment_token_id')
-        card_last_four = data.get('card_last_four')
-        card_type = data.get('card_type')
-        card_expiry_month = data.get('card_expiry_month')
-        card_expiry_year = data.get('card_expiry_year')
-        cardholder_name = data.get('cardholder_name')
-        is_default = data.get('is_default', False)
-        
-        if not token:
-            return JsonResponse({'error': 'Token الزامی است.'}, status=400)
-        
-        payment_method = PaymentMethod.objects.create(
-            user=request.user,
-            company=getattr(request.user, 'company', None),
-            method_type=PaymentMethod.MethodType.CARD,
-            card_type=card_type,
-            card_last_four=card_last_four,
-            card_expiry_month=card_expiry_month,
-            card_expiry_year=card_expiry_year,
-            cardholder_name=cardholder_name,
-            token=token,
-            ngenius_payment_token_id=ngenius_payment_token_id,
-            is_default=is_default,
-            is_active=True,
-            is_verified=True,
-            metadata=data.get('metadata', {})
-        )
-        
-        return JsonResponse({
-            'success': True,
-            'payment_method_id': payment_method.id,
-            'message': 'روش پرداخت با موفقیت ذخیره شد.'
-        })
-        
-    except Exception as e:
-        return JsonResponse({'error': str(e)}, status=400)
-
-
-@csrf_exempt
-@require_http_methods(["POST"])
-def payment_webhook(request):
-    """Webhook برای دریافت اطلاع از وضعیت پرداخت از N-Genius"""
-    try:
-        payload = json.loads(request.body)
-        webhook_id = payload.get('id') or payload.get('webhook_id')
-        event_type = payload.get('event') or payload.get('event_type')
-        
-        if not webhook_id or not event_type:
-            return JsonResponse({'error': 'Invalid webhook data'}, status=400)
-        
-        # بررسی تکراری نبودن webhook
-        existing_webhook = PaymentWebhook.objects.filter(webhook_id=webhook_id).first()
-        if existing_webhook:
-            return JsonResponse({'message': 'Webhook already processed'}, status=200)
-        
-        webhook = PaymentWebhook.objects.create(
-            event_type=event_type,
-            webhook_id=webhook_id,
-            payload=payload,
-            status=PaymentWebhook.WebhookStatus.PENDING
-        )
-        
-        # پردازش webhook
-        payment_service = NGeniusPaymentService()
-        result = payment_service.process_webhook(webhook)
-        
-        if result.get('success'):
-            webhook.status = PaymentWebhook.WebhookStatus.PROCESSED
-            webhook.processed_at = timezone.now()
-            if result.get('transaction'):
-                webhook.related_transaction = result['transaction']
-            if result.get('subscription'):
-                webhook.related_subscription = result['subscription']
-        else:
-            webhook.status = PaymentWebhook.WebhookStatus.FAILED
-            webhook.error_message = result.get('error', 'Unknown error')
-        
-        webhook.save()
-        
-        return JsonResponse({'message': 'Webhook received'}, status=200)
-        
-    except Exception as e:
-        return JsonResponse({'error': str(e)}, status=400)
-
-
 @login_required
-def payment_success(request):
-    """صفحه موفقیت پرداخت"""
-    transaction_id = request.GET.get('transaction_id')
-    subscription_id = request.GET.get('subscription_id')
+def view_subscription(request):
+    """View current subscription"""
+    company = None
+    if hasattr(request.user, 'owned_company'):
+        company = request.user.owned_company.company
+    else:
+        company_user = CompanyUser.objects.filter(user=request.user, is_active=True).first()
+        if company_user:
+            company = company_user.company
     
-    context = {
-        'transaction_id': transaction_id,
-        'subscription_id': subscription_id,
-    }
+    if not company:
+        messages.error(request, 'You must be associated with a company.')
+        return redirect('/organization/dashboard/')
     
-    return render(request, 'payment/payment_success.html', context)
-
-
-@login_required
-def payment_failed(request):
-    """صفحه ناموفق بودن پرداخت"""
-    error_message = request.GET.get('error', 'پرداخت ناموفق بود.')
+    subscription = UserSubscription.objects.filter(
+        company=company,
+        user=request.user
+    ).first()
     
-    context = {
-        'error_message': error_message,
-    }
+    # Auto-process pending subscriptions!
+    if subscription and subscription.status == 'pending':
+        # Find the transaction
+        transaction = PaymentTransaction.objects.filter(
+            subscription=subscription,
+            status='pending'
+        ).first()
+        
+        if transaction and transaction.ngenius_reference:
+            # Clear any previous messages before redirecting
+            from django.contrib.messages import get_messages
+            storage = get_messages(request)
+            storage.used = True
+            
+            # Redirect to callback to process the payment
+            print(f"[AUTO-REDIRECT] Pending subscription {subscription.id} to callback")
+            return redirect(f'/payment/callback/?ref={transaction.ngenius_reference}')
     
-    return render(request, 'payment/payment_failed.html', context)
+    return render(request, 'payment/subscription_details.html', {
+        'company': company,
+        'subscription': subscription
+    })
 

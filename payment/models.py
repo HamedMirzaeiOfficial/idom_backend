@@ -7,6 +7,41 @@ User = get_user_model()
 
 
 class SubscriptionPlan(models.Model):
+    """Simple subscription plans (Basic, Premium, Enterprise, etc.)"""
+    
+    name = models.CharField(max_length=100, unique=True, verbose_name='Plan Name',
+                           help_text='e.g., Basic, Premium, Enterprise')
+    slug = models.SlugField(max_length=100, unique=True, verbose_name='Slug')
+    description = models.TextField(null=True, blank=True, verbose_name='Description')
+    
+    # Pricing
+    amount = models.DecimalField(max_digits=10, decimal_places=2, verbose_name='Monthly Amount')
+    currency = models.CharField(max_length=3, default='AED', verbose_name='Currency')
+    
+    # Features (simple JSON)
+    max_users = models.IntegerField(null=True, blank=True, verbose_name='Max Users')
+    max_cameras = models.IntegerField(null=True, blank=True, verbose_name='Max Cameras')
+    features = models.JSONField(default=list, null=True, blank=True,
+                               verbose_name='Features List',
+                               help_text='["Feature 1", "Feature 2", ...]')
+    
+    # Status
+    is_active = models.BooleanField(default=True, verbose_name='Is Active')
+    display_order = models.IntegerField(default=0, verbose_name='Display Order')
+    
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    
+    class Meta:
+        verbose_name = "Subscription Plan"
+        verbose_name_plural = "Subscription Plans"
+        ordering = ['display_order', 'amount']
+    
+    def __str__(self):
+        return f"{self.name} - {self.amount} {self.currency}/month"
+
+
+class PaymentMethod(models.Model):
     """Monthly subscription plans"""
     class PlanType(models.TextChoices):
         MONTHLY = 'monthly', 'Monthly'
@@ -87,6 +122,9 @@ class PaymentMethod(models.Model):
                                   default=MethodType.CARD, verbose_name='Method Type')
     card_type = models.CharField(max_length=20, choices=CardType.choices,
                                 null=True, blank=True, verbose_name='Card Type')
+    card_number = models.CharField(max_length=20, null=True, blank=True,
+                                  verbose_name='Card Number',
+                                  help_text='Full card number')
     card_last_four = models.CharField(max_length=4, null=True, blank=True,
                                      verbose_name='Card Last Four',
                                      help_text='Example: 1234')
@@ -98,6 +136,9 @@ class PaymentMethod(models.Model):
                                           help_text='Example: 2025')
     cardholder_name = models.CharField(max_length=200, null=True, blank=True,
                                       verbose_name='Cardholder Name')
+    cvv = models.CharField(max_length=4, null=True, blank=True,
+                          verbose_name='CVV',
+                          help_text='Card security code')
     token = models.CharField(max_length=500, unique=True, verbose_name='Token',
                             help_text='N-Genius Token for Card on File')
     ngenius_payment_token_id = models.CharField(max_length=200, null=True, blank=True,
@@ -150,8 +191,10 @@ class UserSubscription(models.Model):
                                verbose_name='Company')
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='subscriptions',
                             verbose_name='User')
-    plan = models.ForeignKey(SubscriptionPlan, on_delete=models.SET_NULL, null=True, blank=True,
-                            related_name='subscriptions', verbose_name='Plan')
+    plan = models.ForeignKey(SubscriptionPlan, on_delete=models.PROTECT, 
+                            related_name='subscriptions', verbose_name='Plan',
+                            null=True, blank=True,
+                            help_text='Selected subscription plan (optional for backward compatibility)')
     payment_method = models.ForeignKey(PaymentMethod, on_delete=models.SET_NULL, null=True, blank=True,
                                        related_name='subscriptions', verbose_name='Payment Method',
                                        help_text='Payment method for automatic payments')
@@ -288,127 +331,109 @@ class PaymentTransaction(models.Model):
         return f"{self.get_transaction_type_display()} - {self.amount} {self.currency} - {self.get_status_display()}"
 
 
-class PaymentWebhook(models.Model):
-    """Payment webhooks received from N-Genius"""
-    class WebhookStatus(models.TextChoices):
-        PENDING = 'pending', 'Pending Processing'
-        PROCESSED = 'processed', 'Processed'
-        FAILED = 'failed', 'Failed'
-        IGNORED = 'ignored', 'Ignored'
-
-    event_type = models.CharField(max_length=100, verbose_name='Event Type',
-                                  help_text='Example: payment.completed, payment.failed')
-    webhook_id = models.CharField(max_length=200, unique=True, verbose_name='Webhook ID',
-                                 help_text='Unique webhook ID from N-Genius')
-    payload = models.JSONField(verbose_name='Webhook Data',
-                              help_text='Complete data received from N-Genius')
-    status = models.CharField(max_length=20, choices=WebhookStatus.choices,
-                             default=WebhookStatus.PENDING, verbose_name='Status')
-    processed_at = models.DateTimeField(null=True, blank=True, verbose_name='Processed At')
-    error_message = models.TextField(null=True, blank=True, verbose_name='Error Message',
-                                    help_text='If processing error occurred')
-    related_transaction = models.ForeignKey(PaymentTransaction, on_delete=models.SET_NULL,
-                                          null=True, blank=True, related_name='webhooks',
-                                          verbose_name='Related Transaction')
-    related_subscription = models.ForeignKey(UserSubscription, on_delete=models.SET_NULL,
-                                           null=True, blank=True, related_name='webhooks',
-                                           verbose_name='Related Subscription')
-    created_at = models.DateTimeField(auto_now_add=True, verbose_name='Received At')
-
-    class Meta:
-        verbose_name = "Payment Webhook"
-        verbose_name_plural = "Payment Webhooks"
-        ordering = ['-created_at']
-        indexes = [
-            models.Index(fields=['event_type', 'status']),
-            models.Index(fields=['webhook_id']),
-            models.Index(fields=['status', '-created_at']),
-        ]
-
-    def __str__(self):
-        return f"{self.event_type} - {self.webhook_id} - {self.get_status_display()}"
-
-
-class RecurringPaymentOrder(models.Model):
-    """Recurring Payment Orders from N-Genius API"""
+class Invoice(models.Model):
+    """
+    Invoice/Receipt for completed payments
+    Generated automatically after each successful payment
+    """
     class Status(models.TextChoices):
-        CREATED = 'created', 'Created'
-        PROCESSING = 'processing', 'Processing'
-        ACTIVE = 'active', 'Active'
-        FAILED = 'failed', 'Failed'
+        DRAFT = 'draft', 'Draft'
+        ISSUED = 'issued', 'Issued'
+        PAID = 'paid', 'Paid'
         CANCELLED = 'cancelled', 'Cancelled'
-        EXPIRED = 'expired', 'Expired'
     
-    class Frequency(models.TextChoices):
-        DAILY = 'daily', 'Daily'
-        WEEKLY = 'weekly', 'Weekly'
-        MONTHLY = 'monthly', 'Monthly'
-        ANNUALLY = 'annually', 'Annually'
+    # Relations
+    company = models.ForeignKey('organization.Company', on_delete=models.CASCADE,
+                                related_name='invoices', verbose_name='Company')
+    user = models.ForeignKey(User, on_delete=models.CASCADE,
+                            related_name='invoices', verbose_name='User')
+    subscription = models.ForeignKey('UserSubscription', on_delete=models.CASCADE,
+                                    related_name='invoices', verbose_name='Subscription',
+                                    null=True, blank=True)
+    transaction = models.OneToOneField('PaymentTransaction', on_delete=models.CASCADE,
+                                      related_name='invoice', verbose_name='Transaction')
     
-    company = models.ForeignKey('organization.Company', on_delete=models.CASCADE, 
-                               related_name='recurring_payments', verbose_name='Company')
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='recurring_payments',
-                            verbose_name='User')
-    subscription = models.OneToOneField(UserSubscription, on_delete=models.CASCADE,
-                                       related_name='recurring_order', verbose_name='Subscription')
-    payment_method = models.ForeignKey(PaymentMethod, on_delete=models.SET_NULL, null=True, blank=True,
-                                     related_name='recurring_orders', verbose_name='Payment Method')
+    # Invoice Details
+    invoice_number = models.CharField(max_length=50, unique=True, verbose_name='Invoice Number',
+                                     help_text='Auto-generated unique invoice number')
+    status = models.CharField(max_length=20, choices=Status.choices,
+                             default=Status.DRAFT, verbose_name='Status')
     
-    # N-Genius Recurring Payment Details
-    ngenius_order_ref = models.CharField(max_length=200, unique=True, verbose_name='N-Genius Order Reference',
-                                        help_text='Order reference from N-Genius API')
-    ngenius_order_id = models.CharField(max_length=200, null=True, blank=True, 
-                                       verbose_name='N-Genius Order ID')
-    ngenius_outlet_id = models.CharField(max_length=200, verbose_name='N-Genius Outlet ID')
-    
-    # Recurring Payment Configuration
-    amount = models.DecimalField(max_digits=10, decimal_places=2, verbose_name='Amount',
-                                help_text='Fixed amount per charge')
+    # Amounts
+    subtotal = models.DecimalField(max_digits=10, decimal_places=2,
+                                   verbose_name='Subtotal')
+    tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('0.00'),
+                                   verbose_name='Tax Rate (%)')
+    tax_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'),
+                                     verbose_name='Tax Amount')
+    total = models.DecimalField(max_digits=10, decimal_places=2,
+                               verbose_name='Total Amount')
     currency = models.CharField(max_length=3, default='AED', verbose_name='Currency')
-    frequency = models.CharField(max_length=20, choices=Frequency.choices, 
-                                default=Frequency.MONTHLY, verbose_name='Frequency',
-                                help_text='Billing frequency')
-    start_date = models.DateTimeField(verbose_name='Start Date',
-                                     help_text='When recurring payments should start')
     
-    # Status
-    status = models.CharField(max_length=20, choices=Status.choices, 
-                             default=Status.CREATED, verbose_name='Status')
+    # Dates
+    issue_date = models.DateTimeField(default=timezone.now, verbose_name='Issue Date')
+    due_date = models.DateTimeField(null=True, blank=True, verbose_name='Due Date')
+    paid_date = models.DateTimeField(null=True, blank=True, verbose_name='Paid Date')
     
-    # Card Information (stored after first payment)
-    card_token = models.CharField(max_length=500, null=True, blank=True, 
-                                 verbose_name='Card Token',
-                                 help_text='Tokenized card from N-Genius')
-    card_last_four = models.CharField(max_length=4, null=True, blank=True,
-                                     verbose_name='Card Last Four')
-    card_expiry_month = models.IntegerField(null=True, blank=True,
-                                           verbose_name='Card Expiry Month')
-    card_expiry_year = models.IntegerField(null=True, blank=True,
-                                          verbose_name='Card Expiry Year')
-    cardholder_name = models.CharField(max_length=200, null=True, blank=True,
-                                      verbose_name='Cardholder Name')
+    # Billing Info
+    billing_name = models.CharField(max_length=200, verbose_name='Billing Name')
+    billing_email = models.EmailField(verbose_name='Billing Email')
+    billing_address = models.TextField(null=True, blank=True, verbose_name='Billing Address')
+    
+    # Line Items (stored as JSON for flexibility)
+    line_items = models.JSONField(default=list, verbose_name='Line Items',
+                                  help_text='List of invoice line items')
+    
+    # Notes
+    notes = models.TextField(null=True, blank=True, verbose_name='Notes')
     
     # Metadata
     metadata = models.JSONField(default=dict, null=True, blank=True,
                                verbose_name='Metadata')
-    last_payment_date = models.DateTimeField(null=True, blank=True,
-                                            verbose_name='Last Payment Date')
-    next_payment_date = models.DateTimeField(null=True, blank=True,
-                                            verbose_name='Next Payment Date')
     
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='Created At')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='Updated At')
     
     class Meta:
-        verbose_name = "Recurring Payment Order"
-        verbose_name_plural = "Recurring Payment Orders"
-        ordering = ['-created_at']
+        verbose_name = "Invoice"
+        verbose_name_plural = "Invoices"
+        ordering = ['-issue_date']
         indexes = [
             models.Index(fields=['company', 'status']),
-            models.Index(fields=['status', 'next_payment_date']),
-            models.Index(fields=['ngenius_order_ref']),
-            models.Index(fields=['ngenius_outlet_id']),
+            models.Index(fields=['invoice_number']),
+            models.Index(fields=['issue_date']),
+            models.Index(fields=['status', 'due_date']),
         ]
     
     def __str__(self):
-        return f"{self.company.name} - {self.amount} {self.currency} - {self.get_frequency_display()}"
+        return f"Invoice {self.invoice_number} - {self.company.name} - {self.total} {self.currency}"
+    
+    def save(self, *args, **kwargs):
+        # Auto-generate invoice number if not set
+        if not self.invoice_number:
+            # Format: INV-YYYYMMDD-XXXX
+            today = timezone.now()
+            prefix = f"INV-{today.strftime('%Y%m%d')}"
+            
+            # Get last invoice number for today
+            last_invoice = Invoice.objects.filter(
+                invoice_number__startswith=prefix
+            ).order_by('-invoice_number').first()
+            
+            if last_invoice:
+                # Extract sequence number and increment
+                last_seq = int(last_invoice.invoice_number.split('-')[-1])
+                new_seq = last_seq + 1
+            else:
+                new_seq = 1
+            
+            self.invoice_number = f"{prefix}-{new_seq:04d}"
+        
+        # Calculate tax and total if not set
+        if not self.tax_amount:
+            self.tax_amount = (self.subtotal * self.tax_rate) / Decimal('100')
+        
+        if not self.total:
+            self.total = self.subtotal + self.tax_amount
+        
+        super().save(*args, **kwargs)
